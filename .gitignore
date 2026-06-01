@@ -1,0 +1,15 @@
+# Arquivos de vídeo (evitar upload acidental)
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.m4v
+*.webm
+*.wmv
+*.flv
+
+# macOS
+.DS_Store
+
+# Arquivos temporários do ffmpeg (two-pass)
+ffmpeg2pass-*

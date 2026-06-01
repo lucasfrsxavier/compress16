@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# compress16 — Compressor de vídeo inteligente
+# Comprime vídeos para um tamanho alvo usando two-pass encoding (H.264 + AAC)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+VERSION="1.0.0"
+
+# ── Cores ─────────────────────────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+  BOLD='\033[1m'
+  DIM='\033[2m'
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[0;33m'
+  BLUE='\033[0;34m'
+  CYAN='\033[0;36m'
+  RESET='\033[0m'
+else
+  BOLD='' DIM='' RED='' GREEN='' YELLOW='' BLUE='' CYAN='' RESET=''
+fi
+
+# ── Funções de output ─────────────────────────────────────────────────────────
+info()    { echo -e "${BLUE}ℹ${RESET}  $*"; }
+success() { echo -e "${GREEN}✅${RESET} $*"; }
+warn()    { echo -e "${YELLOW}⚠${RESET}  $*"; }
+error()   { echo -e "${RED}✖${RESET}  $*" >&2; }
+header()  { echo -e "\n${BOLD}${CYAN}$*${RESET}"; }
+
+# ── Help ──────────────────────────────────────────────────────────────────────
+show_help() {
+  cat <<EOF
+
+${BOLD}🎬 compress16${RESET} v${VERSION} — Compressor de vídeo inteligente
+
+${BOLD}USO:${RESET}
+  compress16 [opções] [arquivo] [tamanho_mb]
+
+${BOLD}ARGUMENTOS:${RESET}
+  arquivo       Caminho do vídeo a comprimir (opcional)
+                Se omitido, usa o vídeo mais recente em ~/comprimir-video
+  tamanho_mb    Tamanho alvo em MB (padrão: 16)
+
+${BOLD}OPÇÕES:${RESET}
+  -h, --help      Exibe esta ajuda
+  -v, --version   Exibe a versão
+  -s, --sim       Pula a confirmação (modo silencioso)
+
+${BOLD}EXEMPLOS:${RESET}
+  compress16                         # vídeo mais recente, 16 MB
+  compress16 25                      # vídeo mais recente, 25 MB
+  compress16 video.mp4               # arquivo específico, 16 MB
+  compress16 video.mp4 10            # arquivo específico, 10 MB
+  compress16 -s video.mp4 8          # sem confirmação, 8 MB
+
+${BOLD}FORMATOS SUPORTADOS:${RESET}
+  mp4, mov, mkv, avi, m4v, webm
+
+${BOLD}REQUISITOS:${RESET}
+  ffmpeg e ffprobe instalados no sistema.
+
+EOF
+}
+
+# ── Verificar dependências ────────────────────────────────────────────────────
+check_deps() {
+  local missing=()
+  for cmd in ffmpeg ffprobe; do
+    if ! command -v "$cmd" &>/dev/null; then
+      missing+=("$cmd")
+    fi
+  done
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    error "Dependência(s) não encontrada(s): ${BOLD}${missing[*]}${RESET}"
+    echo ""
+    echo "  Instale com:"
+    echo "    macOS:  brew install ffmpeg"
+    echo "    Ubuntu: sudo apt install ffmpeg"
+    echo "    Fedora: sudo dnf install ffmpeg"
+    exit 1
+  fi
+}
+
+# ── Detectar SO para stat compatível ─────────────────────────────────────────
+get_mod_time() {
+  if [[ "$(uname)" == "Darwin" ]]; then
+    stat -f "%m" "$1"
+  else
+    stat -c "%Y" "$1"
+  fi
+}
+
+# ── Encontrar vídeo mais recente na pasta ─────────────────────────────────────
+find_latest_video() {
+  local dir="$1"
+  local latest_file=""
+  local latest_time=0
+
+  while IFS= read -r -d '' file; do
+    local mod_time
+    mod_time=$(get_mod_time "$file")
+    if [[ "$mod_time" -gt "$latest_time" ]]; then
+      latest_time="$mod_time"
+      latest_file="$file"
+    fi
+  done < <(find "$dir" -maxdepth 1 -type f \( \
+    -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" \
+    -o -iname "*.avi" -o -iname "*.m4v" -o -iname "*.webm" \
+  \) -print0)
+
+  if [[ -n "$latest_file" ]]; then
+    echo "$latest_file"
+  fi
+}
+
+# ── Formatar tamanho em bytes para humano ─────────────────────────────────────
+format_size() {
+  local bytes="$1"
+  if [[ "$bytes" -ge 1073741824 ]]; then
+    awk "BEGIN { printf \"%.1f GB\", $bytes / 1073741824 }"
+  elif [[ "$bytes" -ge 1048576 ]]; then
+    awk "BEGIN { printf \"%.1f MB\", $bytes / 1048576 }"
+  elif [[ "$bytes" -ge 1024 ]]; then
+    awk "BEGIN { printf \"%.1f KB\", $bytes / 1024 }"
+  else
+    echo "${bytes} B"
+  fi
+}
+
+# ── Formatar duração em segundos para mm:ss ───────────────────────────────────
+format_duration() {
+  local secs="$1"
+  local mins=$((secs / 60))
+  local remaining=$((secs % 60))
+  if [[ "$mins" -gt 0 ]]; then
+    printf "%dm %02ds" "$mins" "$remaining"
+  else
+    printf "%ds" "$remaining"
+  fi
+}
+
+# ── Tamanho do arquivo em bytes (compatível) ─────────────────────────────────
+file_size_bytes() {
+  if [[ "$(uname)" == "Darwin" ]]; then
+    stat -f "%z" "$1"
+  else
+    stat -c "%s" "$1"
+  fi
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# MAIN
+# ═══════════════════════════════════════════════════════════════════════════════
+
+PASTA_DEFAULT="$HOME/comprimir-video"
+TARGET_MB=""
+INPUT_FILE=""
+SKIP_CONFIRM=false
+
+# ── Parsear argumentos ────────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      show_help
+      exit 0
+      ;;
+    -v|--version)
+      echo "compress16 v${VERSION}"
+      exit 0
+      ;;
+    -s|--sim)
+      SKIP_CONFIRM=true
+      shift
+      ;;
+    -*)
+      error "Opção desconhecida: $1"
+      echo "  Use ${BOLD}compress16 --help${RESET} para ver as opções."
+      exit 1
+      ;;
+    *)
+      # É um número? → tamanho alvo
+      if [[ "$1" =~ ^[0-9]+$ ]]; then
+        TARGET_MB="$1"
+      # É um arquivo? → input
+      elif [[ -f "$1" ]]; then
+        INPUT_FILE="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+      else
+        error "Arquivo não encontrado: $1"
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+# ── Verificações ──────────────────────────────────────────────────────────────
+check_deps
+
+# ── Resolver tamanho alvo ────────────────────────────────────────────────────
+if [[ -z "$TARGET_MB" ]]; then
+  read -rp "$(echo -e "${CYAN}🎯 Tamanho desejado em MB${RESET} ${DIM}(padrão: 16)${RESET}: ")" TARGET_MB
+  TARGET_MB="${TARGET_MB:-16}"
+fi
+
+if ! [[ "$TARGET_MB" =~ ^[0-9]+$ ]] || [[ "$TARGET_MB" -lt 1 ]]; then
+  error "Tamanho inválido '${TARGET_MB}'. Informe um número inteiro positivo (em MB)."
+  exit 1
+fi
+
+# ── Resolver arquivo de entrada ───────────────────────────────────────────────
+if [[ -z "$INPUT_FILE" ]]; then
+  # Criar pasta se não existir
+  mkdir -p "$PASTA_DEFAULT"
+  INPUT_FILE=$(find_latest_video "$PASTA_DEFAULT")
+
+  if [[ -z "$INPUT_FILE" ]]; then
+    error "Nenhum vídeo encontrado em ${BOLD}$PASTA_DEFAULT${RESET}"
+    echo ""
+    echo "  Coloque um vídeo na pasta ou informe o caminho:"
+    echo "  ${DIM}compress16 /caminho/do/video.mp4${RESET}"
+    exit 1
+  fi
+fi
+
+# ── Informações do vídeo ─────────────────────────────────────────────────────
+IN_BASENAME="$(basename "$INPUT_FILE")"
+IN_DIR="$(dirname "$INPUT_FILE")"
+IN_NAME="${IN_BASENAME%.*}"
+OUT="${IN_DIR}/${IN_NAME}-compactado.mp4"
+
+IN_SIZE=$(file_size_bytes "$INPUT_FILE")
+IN_SIZE_HUMAN=$(format_size "$IN_SIZE")
+
+DUR="$(ffprobe -v error -show_entries format=duration -of default=nk=1:nw=1 "$INPUT_FILE")"
+DUR_INT="$(printf "%.0f" "$DUR")"
+if [[ "$DUR_INT" -lt 1 ]]; then DUR_INT=1; fi
+DUR_HUMAN=$(format_duration "$DUR_INT")
+
+# ── Cálculo de bitrate ───────────────────────────────────────────────────────
+TARGET_BITS=$((TARGET_MB * 1024 * 1024 * 8))
+TOTAL_BPS=$((TARGET_BITS / DUR_INT))
+
+AUDIO_BPS=96000
+OVERHEAD=$((TOTAL_BPS * 4 / 100))
+VIDEO_BPS=$((TOTAL_BPS - AUDIO_BPS - OVERHEAD))
+if [[ $VIDEO_BPS -lt 300000 ]]; then VIDEO_BPS=300000; fi
+VIDEO_K=$((VIDEO_BPS / 1000))
+
+# ── Resumo ────────────────────────────────────────────────────────────────────
+header "🎬 compress16 — Compressor de vídeo"
+echo ""
+echo -e "  ${BOLD}📁 Arquivo:${RESET}    $IN_BASENAME ${DIM}($IN_SIZE_HUMAN)${RESET}"
+echo -e "  ${BOLD}⏱  Duração:${RESET}    $DUR_HUMAN"
+echo -e "  ${BOLD}🎯 Alvo:${RESET}       ${TARGET_MB} MB"
+echo -e "  ${BOLD}🎞  Bitrate:${RESET}    ${VIDEO_K}k vídeo | 96k áudio"
+echo -e "  ${BOLD}📦 Saída:${RESET}      ${IN_NAME}-compactado.mp4"
+echo ""
+
+# Avisar se o alvo é maior que o original
+if [[ $((TARGET_MB * 1048576)) -ge "$IN_SIZE" ]]; then
+  warn "O arquivo original já é menor que o alvo de ${TARGET_MB} MB!"
+  warn "A compressão pode não ter efeito ou até aumentar o tamanho."
+  echo ""
+fi
+
+# ── Confirmação ───────────────────────────────────────────────────────────────
+if [[ "$SKIP_CONFIRM" != true ]]; then
+  read -rp "$(echo -e "  ${BOLD}Iniciar compressão?${RESET} ${DIM}[S/n]${RESET} ")" CONFIRMA
+  CONFIRMA="${CONFIRMA:-s}"
+  if [[ ! "$CONFIRMA" =~ ^[sSimSIMySY]$ ]]; then
+    info "Operação cancelada."
+    exit 0
+  fi
+  echo ""
+fi
+
+# ── Two-pass encoding ────────────────────────────────────────────────────────
+PASSLOG_PREFIX="${IN_DIR}/ffmpeg2pass-compress16"
+
+# Limpar arquivos de pass anterior se existirem
+rm -f "${PASSLOG_PREFIX}"-*.log "${PASSLOG_PREFIX}"-*.log.mbtree 2>/dev/null || true
+
+echo -e "  ${YELLOW}⏳ Pass 1/2${RESET} — Analisando vídeo..."
+ffmpeg -y -i "$INPUT_FILE" \
+  -c:v libx264 -b:v "${VIDEO_K}k" -maxrate "${VIDEO_K}k" -bufsize "$((VIDEO_K * 2))k" \
+  -an \
+  -pass 1 -passlogfile "$PASSLOG_PREFIX" \
+  -f null /dev/null 2>/dev/null
+
+echo -e "  ${YELLOW}⏳ Pass 2/2${RESET} — Comprimindo..."
+ffmpeg -y -i "$INPUT_FILE" \
+  -c:v libx264 -b:v "${VIDEO_K}k" -maxrate "${VIDEO_K}k" -bufsize "$((VIDEO_K * 2))k" \
+  -c:a aac -b:a 96k \
+  -movflags +faststart \
+  -pass 2 -passlogfile "$PASSLOG_PREFIX" \
+  "$OUT" 2>/dev/null
+
+# Limpar logs do two-pass
+rm -f "${PASSLOG_PREFIX}"-*.log "${PASSLOG_PREFIX}"-*.log.mbtree 2>/dev/null || true
+
+# ── Resultado ─────────────────────────────────────────────────────────────────
+echo ""
+if [[ -f "$OUT" ]]; then
+  OUT_SIZE=$(file_size_bytes "$OUT")
+  OUT_SIZE_HUMAN=$(format_size "$OUT_SIZE")
+
+  if [[ "$IN_SIZE" -gt 0 ]]; then
+    REDUCTION=$(awk "BEGIN { printf \"%.1f\", (1 - $OUT_SIZE / $IN_SIZE) * 100 }")
+  else
+    REDUCTION="0.0"
+  fi
+
+  TARGET_BYTES=$((TARGET_MB * 1048576))
+
+  header "✅ Concluído!"
+  echo ""
+  echo -e "  ${BOLD}📦 Arquivo:${RESET}     $(basename "$OUT")"
+  echo -e "  ${BOLD}📉 Tamanho:${RESET}     ${IN_SIZE_HUMAN} → ${GREEN}${OUT_SIZE_HUMAN}${RESET} ${DIM}(${REDUCTION}% menor)${RESET}"
+
+  if [[ "$OUT_SIZE" -le "$TARGET_BYTES" ]]; then
+    echo -e "  ${BOLD}🎯 Alvo:${RESET}        ${GREEN}✓ Dentro do limite de ${TARGET_MB} MB${RESET}"
+  else
+    echo -e "  ${BOLD}🎯 Alvo:${RESET}        ${RED}✗ Ultrapassou o limite de ${TARGET_MB} MB${RESET}"
+  fi
+
+  echo -e "  ${BOLD}📂 Local:${RESET}       ${IN_DIR}/"
+  echo ""
+else
+  error "Algo deu errado. O arquivo de saída não foi criado."
+  exit 1
+fi
